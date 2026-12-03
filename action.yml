@@ -1,0 +1,234 @@
+name: "CRA Scan Action"
+description: "Generates a CycloneDX 1.6 JSON SBOM with syft, scans with osv-scanner, normalizes findings, and submits to CRA Portal without source code leaving CI."
+
+inputs:
+  api-url:
+    description: "Base URL of the CRA Portal API"
+    required: true
+  api-key:
+    description: "CRA Portal CI/CD API key (cra_live_...)"
+    required: true
+  organization-id:
+    description: "Organization UUID"
+    required: true
+  product-id:
+    description: "Product UUID"
+    required: true
+  scan-target:
+    description: "Directory or artifact to scan"
+    required: false
+    default: "."
+  event-type:
+    description: "Scan speed mode: pull_request (ephemeral) or release (immutable S3 archive)"
+    required: false
+    default: "pull_request"
+  syft-version:
+    description: "Pinned Anchore Syft release tag"
+    required: false
+    default: "v1.57.2"
+  osv-scanner-version:
+    description: "Pinned Google OSV-Scanner release tag"
+    required: false
+    default: "v2.7.1"
+  fail-on-gate:
+    description: "Fail the CI step when LineageMark gateStatus is 'failed' (true/false)"
+    required: false
+    default: "false"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Generate CycloneDX JSON SBOM with Syft
+      shell: bash
+      run: |
+        curl -sSfL https://raw.githubusercontent.com/anchore/syft/main/install.sh | sh -s -- -b /usr/local/bin "${{ inputs.syft-version }}"
+        syft "dir:${{ inputs.scan-target }}" -o cyclonedx-json=sbom.json
+
+    - name: Tag JS Dev-Only Dependencies as CycloneDX Excluded
+      shell: bash
+      run: |
+        node -e '
+          const fs = require("fs");
+          const path = require("path");
+          const target = process.argv[1] || ".";
+          const sbom = JSON.parse(fs.readFileSync("sbom.json", "utf8"));
+          const prodKeys = new Set();
+          const devKeys = new Set();
+
+          const pkgLockPath = path.join(target, "package-lock.json");
+          if (fs.existsSync(pkgLockPath)) {
+            try {
+              const lock = JSON.parse(fs.readFileSync(pkgLockPath, "utf8"));
+              for (const [pkgPath, info] of Object.entries(lock.packages || {})) {
+                if (!pkgPath || !info || !info.version) continue;
+                const parts = pkgPath.split("node_modules/");
+                const name = parts[parts.length - 1];
+                if (!name) continue;
+                const key = `${name}@${info.version}`;
+                if (info.dev === true) devKeys.add(key);
+                else prodKeys.add(key);
+              }
+            } catch {}
+          }
+
+          const pnpmLockPath = path.join(target, "pnpm-lock.yaml");
+          if (fs.existsSync(pnpmLockPath)) {
+            try {
+              const lines = fs.readFileSync(pnpmLockPath, "utf8").split(/\r?\n/);
+              let inSnapshots = false;
+              let currentKey = null;
+              for (const line of lines) {
+                if (/^(packages|snapshots):\s*$/.test(line)) {
+                  inSnapshots = true;
+                  currentKey = null;
+                  continue;
+                }
+                if (/^\S/.test(line)) {
+                  inSnapshots = false;
+                  currentKey = null;
+                  continue;
+                }
+                if (!inSnapshots) continue;
+                const header = line.match(/^  ['\''"]?([^'\''":]+)['\''"]?:\s*$/);
+                if (header) {
+                  const raw = header[1].replace(/^\//, "");
+                  const atIdx = raw.lastIndexOf("@");
+                  if (atIdx > 0) {
+                    const name = raw.slice(0, atIdx);
+                    const ver = raw.slice(atIdx + 1).split("(")[0];
+                    currentKey = `${name}@${ver}`;
+                  } else {
+                    currentKey = null;
+                  }
+                } else if (currentKey && /^\s+dev:\s*true\s*$/.test(line)) {
+                  devKeys.add(currentKey);
+                } else if (currentKey && /^\s+dev:\s*false\s*$/.test(line)) {
+                  prodKeys.add(currentKey);
+                }
+              }
+            } catch {}
+          }
+
+          const composerLockPath = path.join(target, "composer.lock");
+          if (fs.existsSync(composerLockPath)) {
+            try {
+              const lock = JSON.parse(fs.readFileSync(composerLockPath, "utf8"));
+              const addComposerKeys = (list, set) => {
+                for (const pkg of list || []) {
+                  if (!pkg || !pkg.name || !pkg.version) continue;
+                  const v = String(pkg.version);
+                  set.add(`${pkg.name}@${v}`);
+                  set.add(`${pkg.name}@${v.replace(/^v/, "")}`);
+                }
+              };
+              addComposerKeys(lock.packages, prodKeys);
+              addComposerKeys(lock["packages-dev"], devKeys);
+            } catch {}
+          }
+
+          let tagged = 0;
+          for (const comp of sbom.components || []) {
+            const key = `${comp.name}@${comp.version || ""}`;
+            if (devKeys.has(key) && !prodKeys.has(key) && comp.scope !== "excluded") {
+              comp.scope = "excluded";
+              tagged++;
+            }
+          }
+          fs.writeFileSync("sbom.json", JSON.stringify(sbom));
+          console.log(`Tagged ${tagged} dev-only JS components as scope=excluded`);
+        ' "${{ inputs.scan-target }}"
+
+    - name: Scan SBOM with OSV-Scanner
+      shell: bash
+      run: |
+        curl -sSfL "https://github.com/google/osv-scanner/releases/download/${{ inputs.osv-scanner-version }}/osv-scanner_linux_amd64" -o /usr/local/bin/osv-scanner
+        chmod +x /usr/local/bin/osv-scanner
+        osv-scanner scan --sbom=sbom.json --format=json > osv-results.json || true
+        if [ ! -s osv-results.json ]; then
+          echo '{"results":[]}' > osv-results.json
+        fi
+
+    - name: Normalize Findings & Submit Combined Payload
+      shell: bash
+      env:
+        CRA_API_URL: ${{ inputs.api-url }}
+        CRA_API_KEY: ${{ inputs.api-key }}
+        ORG_ID: ${{ inputs.organization-id }}
+        PRODUCT_ID: ${{ inputs.product-id }}
+        EVENT_TYPE: ${{ inputs.event-type }}
+        FAIL_ON_GATE: ${{ inputs.fail-on-gate }}
+        VERSION_TAG: ${{ github.ref_name }}
+        COMMIT_SHA: ${{ github.sha }}
+      run: |
+        SBOM_SHA256=$(sha256sum sbom.json | awk '{print $1}')
+
+        jq -n \
+          --arg org "$ORG_ID" \
+          --arg prod "$PRODUCT_ID" \
+          --arg evt "$EVENT_TYPE" \
+          --arg tag "$VERSION_TAG" \
+          --arg sha "$COMMIT_SHA" \
+          --arg sbomSha "$SBOM_SHA256" \
+          --slurpfile sbom sbom.json \
+          --slurpfile osv osv-results.json \
+          '
+          def map_severity($score):
+            (($score | tonumber?) // -1) as $n |
+            if $n >= 9.0 then "critical"
+            elif $n >= 7.0 then "high"
+            elif $n >= 4.0 then "medium"
+            elif $n >= 0.1 then "low"
+            else "unknown"
+            end;
+
+          ($sbom[0].components // []) as $comps |
+          [
+            ($osv[0].results // [])[] |
+            (.packages // [])[] |
+            .package as $pkg |
+            (([$comps[] | select(.name == $pkg.name and (.version // "") == ($pkg.version // "")) | .purl] | first)
+              // ("pkg:" + (($pkg.ecosystem // "generic") | ascii_downcase) + "/" + $pkg.name + "@" + ($pkg.version // "unknown"))) as $purl |
+            (.vulnerabilities // []) as $vulns |
+            (.groups // [])[] |
+            (.ids[0] // "UNKNOWN") as $primaryId |
+            ($vulns | map(select(.id == $primaryId or ((.aliases // []) | index($primaryId)))) | first // {}) as $v |
+            {
+              cveId: ($v.aliases // [] | map(select(startswith("CVE-"))) | first // $primaryId),
+              aliases: (.aliases // $v.aliases // []),
+              componentPurl: $purl,
+              installedVersion: ($pkg.version // "unknown"),
+              fixedVersion: ([$v.affected[]?.ranges[]?.events[]?.fixed // empty] | first // null),
+              severity: map_severity(.max_severity),
+              cvssScore: (if .max_severity != null and .max_severity != "" then (.max_severity | tostring) else null end),
+              summary: ($v.summary // $v.details // null)
+            }
+          ] | unique_by([.cveId, .componentPurl]) as $findings |
+          {
+            organizationId: $org,
+            productId: $prod,
+            eventType: $evt,
+            versionTag: $tag,
+            commitSha: $sha,
+            sbom: {
+              document: $sbom[0],
+              sha256: $sbomSha
+            },
+            findings: $findings
+          }
+          ' \
+          | curl -sSfL -X POST "$CRA_API_URL/scans" \
+              -H "Authorization: Bearer $CRA_API_KEY" \
+              -H "X-API-Version: 1" \
+              -H "Content-Type: application/json" \
+              -d @- \
+              -o scan-response.json
+
+        GATE_STATUS=$(jq -r '.gateStatus // "unknown"' scan-response.json)
+        RELEASE_ID=$(jq -r '.releaseId // "unknown"' scan-response.json)
+        echo "LineageMark Release ID: $RELEASE_ID"
+        echo "LineageMark Gate Status: $GATE_STATUS"
+
+        if [ "$FAIL_ON_GATE" = "true" ] && [ "$GATE_STATUS" = "failed" ]; then
+          echo "::error::LineageMark CRA compliance gate failed for release $RELEASE_ID."
+          exit 1
+        fi

@@ -9,8 +9,9 @@ inputs:
     description: "CRA Portal CI/CD API key (cra_live_...)"
     required: true
   organization-id:
-    description: "Organization UUID"
-    required: true
+    description: "Optional Organization UUID (inferred from api-key when omitted)"
+    required: false
+    default: ""
   product-id:
     description: "Product UUID"
     required: true
@@ -203,8 +204,7 @@ runs:
               summary: ($v.summary // $v.details // null)
             }
           ] | unique_by([.cveId, .componentPurl]) as $findings |
-          {
-            organizationId: $org,
+          (if $org != "" then { organizationId: $org } else {} end) + {
             productId: $prod,
             eventType: $evt,
             versionTag: $tag,

@@ -26,8 +26,7 @@ jobs:
         with:
           api-url: https://api.lineagemark.eu
           api-key: ${{ secrets.LINEAGEMARK_API_KEY }}
-          organization-id: ${{ vars.LINEAGEMARK_ORG_ID }}
-          product-id: ${{ vars.LINEAGEMARK_PRODUCT_ID }}
+          product-id: <YOUR_PRODUCT_ID>
           event-type: ${{ startsWith(github.ref, 'refs/tags/') && 'release' || 'pull_request' }}
           fail-on-gate: "true"
 ```
@@ -35,7 +34,7 @@ jobs:
 ## Setup
 
 1. Create an API key in your LineageMark portal under **API Keys** and add it as a GitHub repository secret (`LINEAGEMARK_API_KEY`).
-2. Copy your **Organization ID** and **Product ID** from your product's **CI/CD Setup** modal and add them as GitHub repository variables (`LINEAGEMARK_ORG_ID`, `LINEAGEMARK_PRODUCT_ID`).
+2. Copy your **Product ID** (or the full pre-filled workflow YAML) from your product's **CI/CD Setup** modal.
 
 ## Inputs
 
@@ -43,8 +42,8 @@ jobs:
 | --- | --- | --- | --- |
 | `api-url` | Yes | — | Base URL of the LineageMark API (`https://api.lineagemark.eu`) |
 | `api-key` | Yes | — | Organization CI/CD API key (`cra_live_...`) |
-| `organization-id` | Yes | — | Organization UUID |
 | `product-id` | Yes | — | Target Product UUID |
+| `organization-id` | No | `""` | Optional Organization UUID (inferred from `api-key` when omitted) |
 | `scan-target` | No | `.` | Directory or artifact to scan |
 | `event-type` | No | `pull_request` | `pull_request` (ephemeral check) or `release` (10-year immutable S3 archive) |
 | `syft-version` | No | `v1.57.2` | Pinned Anchore Syft release tag |
